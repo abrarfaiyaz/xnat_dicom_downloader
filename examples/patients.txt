@@ -1,0 +1,4 @@
+# One DICOM patient name per line.
+# Blank lines and comments are ignored.
+NC138_24M
+NC135_BSL

@@ -1,0 +1,518 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Download one XNAT subject/session and prepare a dcmsorter-friendly incoming folder.
+
+Usage:
+  xnat-dicom-download \
+    --host https://xnat.example.edu \
+    --user USERNAME \
+    --project PROJECT_ID \
+    --subject SUBJECT_LABEL \
+    --session SESSION_LABEL \
+    --output /path/to/output
+
+  xnat-dicom-download \
+    --host https://xnat.example.edu \
+    --user USERNAME \
+    --project PROJECT_ID \
+    --dicom-patient-name PATIENT_NAME \
+    --output /path/to/output
+
+Options:
+  --host URL              XNAT server URL. Can also use XNAT_HOST or XNATPY_HOST.
+  --user USER             XNAT username. Can also use XNAT_USER or XNATPY_USER.
+  --project PROJECT       XNAT project ID.
+  --subject SUBJECT       XNAT subject label or ID. Optional with --dicom-patient-name.
+  --session SESSION       XNAT experiment/session label. Uses wildcard matching unless --exact-session is set.
+  --dicom-patient-name NAME
+                          Resolve the XNAT session by matching xnat:dcmPatientName.
+  --output DIR            Output directory.
+  --organized-output DIR  Shared organized DICOM output directory. Default: ./organized_batch_output.
+  --metadata-cache FILE   Cache for DICOM patient name to XNAT experiment lookup.
+                          Default: ./.cache/xnat_patient_cache_PROJECT.json.
+  --refresh-cache         Ignore existing lookup cache and rebuild it.
+  --resource LABEL        XNAT resource label to download. Default: *.
+  --level LEVEL           XNAT download search level. Default: SCAN_RESOURCE.
+  --xnat-bin PATH         Path to the xnat CLI executable. Can also use XNAT_BIN.
+  --direct-experiment     Use "xnat download experiments PROJECT SESSION OUTPUT" instead of batch filters.
+  --exact-session         Match --session exactly instead of as *SESSION*.
+  --skip-download         Reuse DIR/xnat_raw and only rebuild incoming/organized outputs.
+  --no-login              Do not call "xnat login"; use existing netrc/session/env auth.
+  -h, --help              Show this help.
+
+Output:
+  DIR/xnat_raw/           Original xnat download output.
+  DIR/incoming/           Flat .dcm files for dcmsorter sorter.py.
+  ./organized_batch_output/
+                          Shared DICOM output arranged as PatientName/SeriesDate/SeriesNumber.SeriesDescription.
+
+Example dcmsorter run after download:
+  API=FILE \
+  MERCURE_IN_DIR=/path/to/output/incoming \
+  MERCURE_OUT_DIR=/path/to/output/sorted \
+  ARCHIVE_DIR=/path/to/output/archive \
+  CONFIG_DIR=/path/to/dcmsorter-master/config \
+  python3 /path/to/dcmsorter-master/sorter.py
+USAGE
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+require_value() {
+  local option="$1"
+  local value="${2:-}"
+  [[ -n "$value" ]] || die "$option requires a value"
+}
+
+HOST="${XNATPY_HOST:-${XNAT_HOST:-}}"
+USER="${XNATPY_USER:-${XNAT_USER:-}}"
+XNAT_BIN="${XNAT_BIN:-}"
+PROJECT=""
+SUBJECT=""
+SESSION=""
+DICOM_PATIENT_NAME=""
+OUTPUT_DIR=""
+ORGANIZED_DIR="./organized_batch_output"
+METADATA_CACHE=""
+REFRESH_CACHE=0
+RESOURCE="*"
+LEVEL="SCAN_RESOURCE"
+DO_LOGIN=1
+EXACT_SESSION=0
+DIRECT_EXPERIMENT=0
+SKIP_DOWNLOAD=0
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host)
+      require_value "$1" "${2:-}"
+      HOST="$2"
+      shift 2
+      ;;
+    --user|-u)
+      require_value "$1" "${2:-}"
+      USER="$2"
+      shift 2
+      ;;
+    --project)
+      require_value "$1" "${2:-}"
+      PROJECT="$2"
+      shift 2
+      ;;
+    --subject)
+      require_value "$1" "${2:-}"
+      SUBJECT="$2"
+      shift 2
+      ;;
+    --session|--experiment)
+      require_value "$1" "${2:-}"
+      SESSION="$2"
+      shift 2
+      ;;
+    --dicom-patient-name|--patient-name)
+      require_value "$1" "${2:-}"
+      DICOM_PATIENT_NAME="$2"
+      shift 2
+      ;;
+    --output|-o)
+      require_value "$1" "${2:-}"
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    --organized-output)
+      require_value "$1" "${2:-}"
+      ORGANIZED_DIR="$2"
+      shift 2
+      ;;
+    --metadata-cache)
+      require_value "$1" "${2:-}"
+      METADATA_CACHE="$2"
+      shift 2
+      ;;
+    --refresh-cache)
+      REFRESH_CACHE=1
+      shift
+      ;;
+    --resource)
+      require_value "$1" "${2:-}"
+      RESOURCE="$2"
+      shift 2
+      ;;
+    --level)
+      require_value "$1" "${2:-}"
+      LEVEL="$2"
+      shift 2
+      ;;
+    --xnat-bin)
+      require_value "$1" "${2:-}"
+      XNAT_BIN="$2"
+      shift 2
+      ;;
+    --direct-experiment)
+      DIRECT_EXPERIMENT=1
+      shift
+      ;;
+    --exact-session)
+      EXACT_SESSION=1
+      shift
+      ;;
+    --skip-download)
+      SKIP_DOWNLOAD=1
+      shift
+      ;;
+    --no-login)
+      DO_LOGIN=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ -n "$HOST" ]] || die "missing --host or XNAT_HOST"
+[[ -n "$USER" ]] || die "missing --user or XNAT_USER"
+[[ -n "$PROJECT" ]] || die "missing --project"
+if [[ -z "$DICOM_PATIENT_NAME" ]]; then
+  [[ -n "$SUBJECT" ]] || die "missing --subject"
+  [[ -n "$SESSION" ]] || die "missing --session"
+else
+  SUBJECT="${SUBJECT:-$DICOM_PATIENT_NAME}"
+fi
+[[ -n "$OUTPUT_DIR" ]] || die "missing --output"
+METADATA_CACHE="${METADATA_CACHE:-./.cache/xnat_patient_cache_${PROJECT}.json}"
+
+LEVEL="$(printf '%s' "$LEVEL" | tr '[:lower:]' '[:upper:]' | tr '-' '_')"
+EXPERIMENT_FILTER="$SESSION"
+if [[ -n "$SESSION" && "$EXACT_SESSION" -eq 0 && "$SESSION" != *"*"* && "$SESSION" != *"?"* && "$SESSION" != *"["* ]]; then
+  EXPERIMENT_FILTER="*$SESSION*"
+fi
+
+if [[ -z "$XNAT_BIN" ]]; then
+  if command -v xnat >/dev/null 2>&1; then
+    XNAT_BIN="$(command -v xnat)"
+  else
+    USER_BASE="$(python3 -m site --user-base 2>/dev/null || true)"
+    if [[ -n "$USER_BASE" && -x "$USER_BASE/bin/xnat" ]]; then
+      XNAT_BIN="$USER_BASE/bin/xnat"
+    fi
+  fi
+fi
+
+[[ -n "$XNAT_BIN" && -x "$XNAT_BIN" ]] || die 'xnat CLI not found. Install it with: python3 -m pip install xnat, or pass --xnat-bin /path/to/xnat'
+
+XNAT_CHECK_OUTPUT="$("$XNAT_BIN" --version 2>&1)" || {
+  if [[ "$XNAT_CHECK_OUTPUT" == *"dataclass() got an unexpected keyword argument 'slots'"* ]]; then
+    die "the installed xnat CLI requires Python 3.10+, but this executable is using an older Python. Create a Python 3.10+ environment, install xnat there, then rerun with --xnat-bin /path/to/env/bin/xnat"
+  fi
+  die "xnat CLI is installed but failed to start: $XNAT_CHECK_OUTPUT"
+}
+XNAT_PYTHON="python3"
+XNAT_BIN_DIR="$(dirname "$XNAT_BIN")"
+if [[ -x "$XNAT_BIN_DIR/python" ]]; then
+  XNAT_PYTHON="$XNAT_BIN_DIR/python"
+elif [[ -x "$XNAT_BIN_DIR/python3" ]]; then
+  XNAT_PYTHON="$XNAT_BIN_DIR/python3"
+fi
+XNAT_SHEBANG="$(head -n 1 "$XNAT_BIN" 2>/dev/null || true)"
+if [[ "$XNAT_PYTHON" == "python3" && "$XNAT_SHEBANG" == "#!"* && "$XNAT_SHEBANG" != "#!/bin/sh" ]]; then
+  XNAT_SHEBANG="${XNAT_SHEBANG#\#!}"
+  if [[ -x "$XNAT_SHEBANG" ]]; then
+    XNAT_PYTHON="$XNAT_SHEBANG"
+  fi
+fi
+
+mkdir -p "$OUTPUT_DIR"
+RAW_DIR="$OUTPUT_DIR/xnat_raw"
+INCOMING_DIR="$OUTPUT_DIR/incoming"
+mkdir -p "$RAW_DIR" "$INCOMING_DIR" "$ORGANIZED_DIR"
+
+export XNATPY_HOST="$HOST"
+export XNATPY_USER="$USER"
+
+if [[ "$DO_LOGIN" -eq 1 && -z "${XNATPY_JSESSION:-}" ]]; then
+  echo "Logging in to $HOST as $USER. Enter your XNAT password if prompted." >&2
+  export XNATPY_JSESSION
+  XNATPY_JSESSION="$("$XNAT_BIN" login --host "$HOST" --user "$USER")"
+fi
+
+if [[ -n "$DICOM_PATIENT_NAME" && -z "$SESSION" ]]; then
+  echo "Resolving DICOM patient name '$DICOM_PATIENT_NAME' in project '$PROJECT'" >&2
+  REST_ARGS=(--loglevel error)
+  if [[ -n "${XNATPY_JSESSION:-}" ]]; then
+    REST_ARGS+=(--jsession "$XNATPY_JSESSION")
+  fi
+  EXPERIMENTS_JSON="$("$XNAT_BIN" rest get "${REST_ARGS[@]}" --query format=json "/data/archive/projects/$PROJECT/experiments")"
+  SESSION="$(
+    XNAT_BIN="$XNAT_BIN" XNATPY_JSESSION="${XNATPY_JSESSION:-}" PROJECT="$PROJECT" PATIENT_NAME="$DICOM_PATIENT_NAME" CACHE_PATH="$METADATA_CACHE" REFRESH_CACHE="$REFRESH_CACHE" "$XNAT_PYTHON" -c '
+import json
+import os
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+payload = sys.stdin.read().strip()
+if payload.startswith("Result:"):
+    payload = payload.split("Result:", 1)[1].strip()
+else:
+    first_json = min([idx for idx in (payload.find("{"), payload.find("[")) if idx != -1], default=-1)
+    if first_json > 0:
+        payload = payload[first_json:].strip()
+try:
+    data, _ = json.JSONDecoder().raw_decode(payload)
+except json.JSONDecodeError as exc:
+    print(f"Could not parse XNAT experiment list JSON: {exc}", file=sys.stderr)
+    print(f"First response characters: {payload[:300]!r}", file=sys.stderr)
+    sys.exit(2)
+
+rows = data.get("ResultSet", {}).get("Result", [])
+xnat_bin = os.environ["XNAT_BIN"]
+jsession = os.environ.get("XNATPY_JSESSION", "")
+project = os.environ["PROJECT"]
+patient_name = os.environ["PATIENT_NAME"]
+cache_path = os.environ["CACHE_PATH"]
+refresh_cache = os.environ.get("REFRESH_CACHE") == "1"
+total = len(rows)
+
+cache = {"project": project, "experiments": {}, "patients": {}}
+if not refresh_cache and os.path.exists(cache_path):
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if loaded.get("project") == project:
+            cache.update(loaded)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Ignoring unreadable metadata cache {cache_path}: {exc}", file=sys.stderr)
+
+def rebuild_patients():
+    patients = {}
+    for item in cache["experiments"].values():
+        dcm_patient = item.get("dcmPatientName")
+        label = item.get("label")
+        if not dcm_patient or not label:
+            continue
+        patients.setdefault(dcm_patient, [])
+        if not any(existing.get("label") == label for existing in patients[dcm_patient]):
+            patients[dcm_patient].append({"label": label, "id": item.get("id", "")})
+    cache["patients"] = patients
+
+if not refresh_cache:
+    cached_matches = cache.get("patients", {}).get(patient_name, [])
+    if len(cached_matches) == 1:
+        print(f"Using cached DICOM patient lookup from {cache_path}", file=sys.stderr)
+        print(cached_matches[0]["label"])
+        sys.exit(0)
+    if len(cached_matches) > 1:
+        labels = ", ".join(f"{item.get('label')} ({item.get('id', '')})" for item in cached_matches)
+        print(f"Multiple cached experiments matched xnat:dcmPatientName={patient_name!r}: {labels}", file=sys.stderr)
+        sys.exit(4)
+
+if refresh_cache:
+    cache = {"project": project, "experiments": {}, "patients": {}}
+
+fetched = 0
+for index, row in enumerate(rows, start=1):
+    experiment = row.get("label") or row.get("ID") or row.get("id")
+    if not experiment:
+        continue
+    experiment_id = row.get("ID") or row.get("id") or experiment
+    cache_key = experiment_id or experiment
+    cached = cache["experiments"].get(cache_key)
+    if cached and cached.get("dcmPatientName"):
+        continue
+    if fetched == 0 or fetched % 25 == 0:
+        print(f"Fetching uncached experiment metadata {index}/{total}...", file=sys.stderr)
+    fetched += 1
+    path = f"/data/archive/projects/{project}/experiments/{experiment}"
+    cmd = [xnat_bin, "rest", "get", "--loglevel", "error"]
+    if jsession:
+        cmd.extend(["--jsession", jsession])
+    cmd.extend(["--query", "format=xml", path])
+    xml_text = subprocess.check_output(cmd, text=True)
+    if xml_text.lstrip().startswith("Result:"):
+        xml_text = xml_text.split("Result:", 1)[1].strip()
+    else:
+        xml_start = xml_text.find("<")
+        if xml_start > 0:
+            xml_text = xml_text[xml_start:].strip()
+    root_match = re.search(r"<([A-Za-z_][\w.-]*(?::[A-Za-z_][\w.-]*)?)\b", xml_text)
+    if root_match:
+        closing_tag = f"</{root_match.group(1)}>"
+        closing_index = xml_text.rfind(closing_tag)
+        if closing_index != -1:
+            xml_text = xml_text[:closing_index + len(closing_tag)]
+    root = ET.fromstring(xml_text)
+    namespaces = {"xnat": "http://nrg.wustl.edu/xnat"}
+    dcm_patient = root.findtext("xnat:dcmPatientName", namespaces=namespaces)
+    cache["experiments"][cache_key] = {
+        "id": root.attrib.get("ID") or experiment_id or "",
+        "label": root.attrib.get("label") or experiment,
+        "dcmPatientName": dcm_patient or "",
+    }
+
+rebuild_patients()
+try:
+    cache_dir = os.path.dirname(cache_path)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    tmp_cache = f"{cache_path}.tmp"
+    with open(tmp_cache, "w", encoding="utf-8") as f:
+        json.dump(cache, f, indent=2, sort_keys=True)
+    os.replace(tmp_cache, cache_path)
+    print(f"Updated metadata cache: {cache_path}", file=sys.stderr)
+except OSError as exc:
+    print(f"Warning: could not write metadata cache {cache_path}: {exc}", file=sys.stderr)
+
+matches = cache.get("patients", {}).get(patient_name, [])
+if not matches:
+    print(f"No experiment in project {project} had xnat:dcmPatientName={patient_name!r}", file=sys.stderr)
+    sys.exit(3)
+if len(matches) > 1:
+    labels = ", ".join(f"{item.get('label')} ({item.get('id', '')})" for item in matches)
+    print(f"Multiple experiments matched xnat:dcmPatientName={patient_name!r}: {labels}", file=sys.stderr)
+    sys.exit(4)
+
+print(matches[0]["label"])
+' <<< "$EXPERIMENTS_JSON"
+  )"
+  DIRECT_EXPERIMENT=1
+  echo "Resolved DICOM patient name '$DICOM_PATIENT_NAME' to experiment '$SESSION'" >&2
+fi
+
+if [[ "$SKIP_DOWNLOAD" -eq 1 ]]; then
+  echo "Skipping XNAT download and reusing: $RAW_DIR" >&2
+else
+  if [[ "$DIRECT_EXPERIMENT" -eq 1 ]]; then
+    echo "Downloading project=$PROJECT experiment=$SESSION" >&2
+    "$XNAT_BIN" download experiments "$PROJECT" "$SESSION" "$RAW_DIR"
+  else
+    echo "Downloading project=$PROJECT subject=$SUBJECT session-filter=$EXPERIMENT_FILTER resource=$RESOURCE" >&2
+    "$XNAT_BIN" download batch \
+      --project "$PROJECT" \
+      --subject "$SUBJECT" \
+      --experiment "$EXPERIMENT_FILTER" \
+      --resource "$RESOURCE" \
+      --level "$LEVEL" \
+      "$RAW_DIR"
+  fi
+fi
+
+echo "Preparing flat dcmsorter incoming directory: $INCOMING_DIR" >&2
+RAW_DICOM_COUNT="$(find "$RAW_DIR" -type f \( -iname '*.dcm' -o -iname '*.ima' \) | wc -l | tr -d ' ')"
+echo "Found $RAW_DICOM_COUNT DICOM files in raw download" >&2
+echo "Clearing previous staging files in: $INCOMING_DIR" >&2
+find "$INCOMING_DIR" -type f -delete
+find "$RAW_DIR" -type f \( -iname '*.dcm' -o -iname '*.ima' \) -print0 |
+  while IFS= read -r -d '' file; do
+    rel="${file#"$RAW_DIR"/}"
+    rel_hash="$(printf '%s' "$rel" | shasum -a 256)"
+    rel_hash="${rel_hash%% *}"
+    rel_hash="${rel_hash:0:16}"
+    safe_name="${PROJECT}_${SUBJECT}_${rel_hash}.dcm"
+    case "$safe_name" in
+      *.dcm|*.DCM) ;;
+      *) safe_name="${safe_name}.dcm" ;;
+    esac
+    cp -n "$file" "$INCOMING_DIR/$safe_name"
+  done
+
+DICOM_COUNT="$(find "$INCOMING_DIR" -type f -iname '*.dcm' | wc -l | tr -d ' ')"
+echo "Staged $DICOM_COUNT DICOM files in incoming directory" >&2
+if [[ "$DICOM_COUNT" -eq 0 ]]; then
+  die "download completed, but no DICOM files were found under $RAW_DIR. Check that subject '$SUBJECT', session filter '$EXPERIMENT_FILTER', and resource '$RESOURCE' match XNAT exactly."
+fi
+
+echo "Organizing DICOMs into example layout: $ORGANIZED_DIR" >&2
+"$XNAT_PYTHON" - "$INCOMING_DIR" "$ORGANIZED_DIR" <<'PY'
+import os
+import re
+import shutil
+import sys
+
+import pydicom
+
+
+def clean(value, default="UNKNOWN"):
+    value = str(value or default).strip()
+    value = re.sub(r"\s+", "_", value)
+    value = re.sub(r"(?a)[^-\w.]", "", value)
+    return value or default
+
+
+incoming_dir, organized_dir = sys.argv[1], sys.argv[2]
+count = 0
+
+for root, _, files in os.walk(incoming_dir):
+    for name in files:
+        if not name.lower().endswith(".dcm"):
+            continue
+
+        src = os.path.join(root, name)
+        try:
+            ds = pydicom.dcmread(src, stop_before_pixels=True, force=True)
+        except Exception as exc:
+            print(f"Skipping unreadable DICOM {src}: {exc}", file=sys.stderr)
+            continue
+
+        patient = clean(getattr(ds, "PatientName", "UNKNOWN"))
+        series_date = clean(getattr(ds, "SeriesDate", "UNKNOWN_DATE"))
+        series_time = clean(str(getattr(ds, "SeriesTime", "000000")).split(".")[0].ljust(6, "0")[:6])
+        series_number = clean(getattr(ds, "SeriesNumber", "0"))
+        series_description = clean(getattr(ds, "SeriesDescription", "UNKNOWN_SERIES"))
+        echo = clean(getattr(ds, "EchoNumbers", "1"))
+
+        try:
+            instance = str(int(getattr(ds, "InstanceNumber", 0))).zfill(5)
+        except Exception:
+            instance = clean(getattr(ds, "InstanceNumber", "00000")).zfill(5)
+
+        series_dir = f"{series_number}.{series_description}"
+        filename = f"{patient}.{series_date}.{series_time}.{series_number}.{series_description}.Echo_{echo}.{instance}.dcm"
+        dest_dir = os.path.join(organized_dir, patient, series_date, series_dir)
+        os.makedirs(dest_dir, exist_ok=True)
+
+        dest = os.path.join(dest_dir, filename)
+        if os.path.exists(dest) and os.path.getsize(src) == os.path.getsize(dest):
+            continue
+        if os.path.exists(dest):
+            stem, ext = os.path.splitext(filename)
+            i = 1
+            while os.path.exists(os.path.join(dest_dir, f"{stem}-v{i}{ext}")):
+                versioned = os.path.join(dest_dir, f"{stem}-v{i}{ext}")
+                if os.path.getsize(src) == os.path.getsize(versioned):
+                    dest = None
+                    break
+                i += 1
+            if dest is None:
+                continue
+            dest = os.path.join(dest_dir, f"{stem}-v{i}{ext}")
+
+        shutil.copyfile(src, dest)
+        count += 1
+
+print(count)
+PY
+
+cat <<EOF
+Done.
+Raw XNAT download: $RAW_DIR
+dcmsorter input:    $INCOMING_DIR
+Organized DICOMs:   $ORGANIZED_DIR
+DICOM files:        $DICOM_COUNT
+EOF

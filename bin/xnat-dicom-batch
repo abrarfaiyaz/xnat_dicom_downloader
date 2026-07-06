@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Download many XNAT DICOM sessions by DICOM patient name.
+
+Usage:
+  xnat-dicom-batch \
+    --host https://xnat.example.edu \
+    --user USERNAME \
+    --project PROJECT_ID \
+    --patient-list patients.txt \
+    --work-dir ./downloads \
+    --organized-output /path/to/organized_output
+
+The patient list should contain one DICOM patient name per line, for example:
+  NC138_24M
+  NC135_BSL
+
+Options:
+  --host URL              XNAT server URL.
+  --user USER             XNAT username.
+  --project PROJECT       XNAT project ID.
+  --patient-list FILE     Text file with one DICOM patient name per line.
+  --work-dir DIR          Per-subject raw/staging download directory. Default: ./downloads.
+  --organized-output DIR  Shared organized DICOM output directory. Default: ./organized_batch_output.
+  --metadata-cache FILE   Cache file. Default: WORK_DIR/.cache/xnat_patient_cache_PROJECT.json.
+  --xnat-bin PATH         Path to the xnat executable. Default: ../.venv/bin/xnat relative to this script.
+  --refresh-cache         Force cache rebuild on the first subject.
+  --skip-download         Reuse existing WORK_DIR/PATIENT/xnat_raw folders.
+  -h, --help              Show this help.
+USAGE
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+require_value() {
+  local option="$1"
+  local value="${2:-}"
+  [[ -n "$value" ]] || die "$option requires a value"
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DOWNLOAD_BIN="$SCRIPT_DIR/xnat-dicom-download"
+
+HOST=""
+USER=""
+PROJECT=""
+PATIENT_LIST=""
+WORK_DIR="./downloads"
+ORGANIZED_OUTPUT="./organized_batch_output"
+METADATA_CACHE=""
+XNAT_BIN="$SCRIPT_DIR/../.venv/bin/xnat"
+REFRESH_CACHE=0
+SKIP_DOWNLOAD=0
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host)
+      require_value "$1" "${2:-}"
+      HOST="$2"
+      shift 2
+      ;;
+    --user|-u)
+      require_value "$1" "${2:-}"
+      USER="$2"
+      shift 2
+      ;;
+    --project)
+      require_value "$1" "${2:-}"
+      PROJECT="$2"
+      shift 2
+      ;;
+    --patient-list)
+      require_value "$1" "${2:-}"
+      PATIENT_LIST="$2"
+      shift 2
+      ;;
+    --work-dir)
+      require_value "$1" "${2:-}"
+      WORK_DIR="$2"
+      shift 2
+      ;;
+    --organized-output)
+      require_value "$1" "${2:-}"
+      ORGANIZED_OUTPUT="$2"
+      shift 2
+      ;;
+    --metadata-cache)
+      require_value "$1" "${2:-}"
+      METADATA_CACHE="$2"
+      shift 2
+      ;;
+    --xnat-bin)
+      require_value "$1" "${2:-}"
+      XNAT_BIN="$2"
+      shift 2
+      ;;
+    --refresh-cache)
+      REFRESH_CACHE=1
+      shift
+      ;;
+    --skip-download)
+      SKIP_DOWNLOAD=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ -n "$HOST" ]] || die "missing --host"
+[[ -n "$USER" ]] || die "missing --user"
+[[ -n "$PROJECT" ]] || die "missing --project"
+[[ -n "$PATIENT_LIST" ]] || die "missing --patient-list"
+[[ -f "$PATIENT_LIST" ]] || die "patient list not found: $PATIENT_LIST"
+[[ -x "$DOWNLOAD_BIN" ]] || die "download command not found or not executable: $DOWNLOAD_BIN"
+
+mkdir -p "$WORK_DIR" "$ORGANIZED_OUTPUT"
+METADATA_CACHE="${METADATA_CACHE:-$WORK_DIR/.cache/xnat_patient_cache_${PROJECT}.json}"
+
+first_subject=1
+while IFS= read -r patient_name || [[ -n "$patient_name" ]]; do
+  patient_name="${patient_name%%#*}"
+  patient_name="$(printf '%s' "$patient_name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [[ -n "$patient_name" ]] || continue
+
+  echo "==== Downloading $patient_name ===="
+  args=(
+    --xnat-bin "$XNAT_BIN"
+    --host "$HOST"
+    --user "$USER"
+    --project "$PROJECT"
+    --dicom-patient-name "$patient_name"
+    --output "$WORK_DIR/$patient_name"
+    --organized-output "$ORGANIZED_OUTPUT"
+    --metadata-cache "$METADATA_CACHE"
+  )
+
+  if [[ "$REFRESH_CACHE" -eq 1 && "$first_subject" -eq 1 ]]; then
+    args+=(--refresh-cache)
+  fi
+  if [[ "$SKIP_DOWNLOAD" -eq 1 ]]; then
+    args+=(--skip-download)
+  fi
+
+  "$DOWNLOAD_BIN" "${args[@]}"
+  first_subject=0
+done < "$PATIENT_LIST"
+
+echo "Batch complete."
